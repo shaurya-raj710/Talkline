@@ -1,0 +1,6 @@
+{
+  "name": "Talkline",
+  "description": "Daily 30-minute English speaking practice with natural voices, podcast reading briefs, fluency scoring, streaks, and levels.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

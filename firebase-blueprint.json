@@ -1,0 +1,313 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "User Profile",
+      "description": "Private speaking progress, streak stats, and voice preferences for one learner.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "xp": {
+          "type": "number"
+        },
+        "level": {
+          "type": "number"
+        },
+        "currentStreak": {
+          "type": "number"
+        },
+        "bestStreak": {
+          "type": "number"
+        },
+        "totalMinutes": {
+          "type": "number"
+        },
+        "totalSessions": {
+          "type": "number"
+        },
+        "lastPracticeDate": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "preferredVoiceId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "preferredPace": {
+          "type": "string",
+          "enum": ["calm", "natural", "challenge"]
+        },
+        "dailyGoalMinutes": {
+          "type": "number"
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["dark", "light"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "xp",
+        "level",
+        "currentStreak",
+        "bestStreak",
+        "totalMinutes",
+        "totalSessions",
+        "lastPracticeDate",
+        "preferredVoiceId",
+        "preferredPace",
+        "dailyGoalMinutes",
+        "theme",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PracticeSession": {
+      "title": "Practice Session",
+      "description": "Completed daily talk or podcast discussion record with AI fluency analysis.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["talk", "podcast", "interview", "reading"]
+        },
+        "interviewMeta": {
+          "type": "object",
+          "description": "Optional interview difficulty, duration, skills, verdict, and depth/structure scores."
+        },
+        "readingMeta": {
+          "type": "object",
+          "description": "Optional read-aloud pronunciation assessment scores, skipped words, and flagged pronunciation flaws."
+        },
+        "topic": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "voiceId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "voiceLabel": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "durationSeconds": {
+          "type": "number"
+        },
+        "wordCount": {
+          "type": "number"
+        },
+        "wordsPerMinute": {
+          "type": "number"
+        },
+        "fillerCount": {
+          "type": "number"
+        },
+        "counterQuestionsAsked": {
+          "type": "number"
+        },
+        "overallScore": {
+          "type": "number"
+        },
+        "flowScore": {
+          "type": "number"
+        },
+        "vocabScore": {
+          "type": "number"
+        },
+        "grammarScore": {
+          "type": "number"
+        },
+        "confidenceScore": {
+          "type": "number"
+        },
+        "xpEarned": {
+          "type": "number"
+        },
+        "summary": {
+          "type": "string",
+          "maxLength": 1200
+        },
+        "strengths": {
+          "type": "array"
+        },
+        "improvements": {
+          "type": "array"
+        },
+        "tomorrowFocus": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "corrections": {
+          "type": "array"
+        },
+        "fillerBreakdown": {
+          "type": "object"
+        },
+        "transcriptPreview": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "dateKey": {
+          "type": "string",
+          "maxLength": 16
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "mode",
+        "topic",
+        "voiceId",
+        "voiceLabel",
+        "durationSeconds",
+        "wordCount",
+        "wordsPerMinute",
+        "fillerCount",
+        "counterQuestionsAsked",
+        "overallScore",
+        "flowScore",
+        "vocabScore",
+        "grammarScore",
+        "confidenceScore",
+        "xpEarned",
+        "summary",
+        "strengths",
+        "improvements",
+        "tomorrowFocus",
+        "corrections",
+        "fillerBreakdown",
+        "transcriptPreview",
+        "dateKey",
+        "createdAt"
+      ]
+    },
+    "PodcastBrief": {
+      "title": "Podcast Brief",
+      "description": "Pre-read ~1000-word podcast topic brief with key words and counter-questions.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "topic": {
+          "type": "string",
+          "maxLength": 160
+        },
+        "title": {
+          "type": "string",
+          "maxLength": 180
+        },
+        "category": {
+          "type": "string",
+          "maxLength": 60
+        },
+        "body": {
+          "type": "string",
+          "maxLength": 12000
+        },
+        "wordCount": {
+          "type": "number"
+        },
+        "keyWords": {
+          "type": "array"
+        },
+        "starterQuestions": {
+          "type": "array"
+        },
+        "counterQuestions": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "userId",
+        "topic",
+        "title",
+        "category",
+        "body",
+        "wordCount",
+        "keyWords",
+        "starterQuestions",
+        "counterQuestions",
+        "createdAt"
+      ]
+    },
+    "SavedPhrase": {
+      "title": "Saved Phrase",
+      "description": "Useful vocabulary word or improved sentence saved to the user's phrasebook.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "phrase": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "meaning": {
+          "type": "string",
+          "maxLength": 400
+        },
+        "source": {
+          "type": "string",
+          "enum": ["podcast", "report", "custom"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["userId", "phrase", "meaning", "source", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only learner profile, level, streak, and preferences."
+    },
+    "/users/{userId}/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/PracticeSession" },
+      "description": "Owner-only completed speaking and podcast sessions."
+    },
+    "/users/{userId}/briefs/{briefId}": {
+      "schema": { "$ref": "#/entities/PodcastBrief" },
+      "description": "Owner-only generated podcast reading briefs."
+    },
+    "/users/{userId}/phrases/{phraseId}": {
+      "schema": { "$ref": "#/entities/SavedPhrase" },
+      "description": "Owner-only saved vocabulary phrases."
+    }
+  }
+}

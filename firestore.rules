@@ -1,0 +1,389 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Hardened global primitives
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isBoundedNumber(val, minVal, maxVal) {
+      return (val is int || val is float) && val >= minVal && val <= maxVal;
+    }
+
+    function isStringList(arr, maxItems) {
+      return arr is list && arr.size() <= maxItems && (arr.size() == 0 || arr[0] is string);
+    }
+
+    function isMapList(arr, maxItems) {
+      return arr is list && arr.size() <= maxItems && (arr.size() == 0 || arr[0] is map);
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'userId',
+          'displayName',
+          'xp',
+          'level',
+          'currentStreak',
+          'bestStreak',
+          'totalMinutes',
+          'totalSessions',
+          'lastPracticeDate',
+          'preferredVoiceId',
+          'preferredPace',
+          'dailyGoalMinutes',
+          'theme',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'displayName',
+          'xp',
+          'level',
+          'currentStreak',
+          'bestStreak',
+          'totalMinutes',
+          'totalSessions',
+          'lastPracticeDate',
+          'preferredVoiceId',
+          'preferredPace',
+          'dailyGoalMinutes',
+          'theme',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && isValidId(data.userId)
+        && isBoundedString(data.displayName, 1, 80)
+        && isBoundedNumber(data.xp, 0, 1000000)
+        && isBoundedNumber(data.level, 1, 8)
+        && isBoundedNumber(data.currentStreak, 0, 10000)
+        && isBoundedNumber(data.bestStreak, 0, 10000)
+        && isBoundedNumber(data.totalMinutes, 0, 500000)
+        && isBoundedNumber(data.totalSessions, 0, 100000)
+        && isBoundedString(data.lastPracticeDate, 0, 16)
+        && isBoundedString(data.preferredVoiceId, 1, 64)
+        && data.preferredPace in ['calm', 'natural', 'challenge']
+        && isBoundedNumber(data.dailyGoalMinutes, 5, 120)
+        && data.theme in ['dark', 'light']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSession(data, userId) {
+      return data.keys().hasAll([
+          'userId',
+          'mode',
+          'topic',
+          'voiceId',
+          'voiceLabel',
+          'durationSeconds',
+          'wordCount',
+          'wordsPerMinute',
+          'fillerCount',
+          'counterQuestionsAsked',
+          'overallScore',
+          'flowScore',
+          'vocabScore',
+          'grammarScore',
+          'confidenceScore',
+          'xpEarned',
+          'summary',
+          'strengths',
+          'improvements',
+          'tomorrowFocus',
+          'corrections',
+          'fillerBreakdown',
+          'transcriptPreview',
+          'dateKey',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'mode',
+          'topic',
+          'voiceId',
+          'voiceLabel',
+          'durationSeconds',
+          'wordCount',
+          'wordsPerMinute',
+          'fillerCount',
+          'counterQuestionsAsked',
+          'overallScore',
+          'flowScore',
+          'vocabScore',
+          'grammarScore',
+          'confidenceScore',
+          'xpEarned',
+          'summary',
+          'strengths',
+          'improvements',
+          'tomorrowFocus',
+          'corrections',
+          'fillerBreakdown',
+          'transcriptPreview',
+          'dateKey',
+          'interviewMeta',
+          'readingMeta',
+          'createdAt'
+        ])
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && isValidId(data.userId)
+        && data.mode in ['talk', 'podcast', 'interview', 'reading']
+        && isBoundedString(data.topic, 1, 160)
+        && isBoundedString(data.voiceId, 1, 64)
+        && isBoundedString(data.voiceLabel, 1, 64)
+        && isBoundedNumber(data.durationSeconds, 0, 7200)
+        && isBoundedNumber(data.wordCount, 0, 50000)
+        && isBoundedNumber(data.wordsPerMinute, 0, 400)
+        && isBoundedNumber(data.fillerCount, 0, 5000)
+        && isBoundedNumber(data.counterQuestionsAsked, 0, 500)
+        && isBoundedNumber(data.overallScore, 0, 100)
+        && isBoundedNumber(data.flowScore, 0, 100)
+        && isBoundedNumber(data.vocabScore, 0, 100)
+        && isBoundedNumber(data.grammarScore, 0, 100)
+        && isBoundedNumber(data.confidenceScore, 0, 100)
+        && isBoundedNumber(data.xpEarned, 0, 2000)
+        && isBoundedString(data.summary, 1, 1200)
+        && isStringList(data.strengths, 6)
+        && isStringList(data.improvements, 6)
+        && isBoundedString(data.tomorrowFocus, 1, 300)
+        && isMapList(data.corrections, 8)
+        && data.fillerBreakdown is map
+        && data.fillerBreakdown.keys().size() <= 16
+        && isBoundedString(data.transcriptPreview, 0, 8000)
+        && isBoundedString(data.dateKey, 8, 16)
+        && (!('interviewMeta' in data) || (
+          data.interviewMeta is map
+          && data.interviewMeta.keys().hasAll([
+            'difficulty',
+            'skillLevel',
+            'plannedMinutes',
+            'skills',
+            'verdict',
+            'depthScore',
+            'structureScore'
+          ])
+          && data.interviewMeta.keys().hasOnly([
+            'difficulty',
+            'skillLevel',
+            'plannedMinutes',
+            'skills',
+            'verdict',
+            'depthScore',
+            'structureScore'
+          ])
+          && data.interviewMeta.difficulty in ['easy', 'medium', 'hard']
+          && data.interviewMeta.skillLevel in ['beginner', 'intermediate', 'strong']
+          && isBoundedNumber(data.interviewMeta.plannedMinutes, 5, 60)
+          && isBoundedString(data.interviewMeta.skills, 0, 400)
+          && isBoundedString(data.interviewMeta.verdict, 1, 80)
+          && isBoundedNumber(data.interviewMeta.depthScore, 0, 100)
+          && isBoundedNumber(data.interviewMeta.structureScore, 0, 100)
+        ))
+        && (!('readingMeta' in data) || (
+          data.readingMeta is map
+          && data.readingMeta.keys().hasAll([
+            'difficulty',
+            'targetWords',
+            'pronunciationScore',
+            'accuracyScore',
+            'pacingScore',
+            'skippedCount',
+            'misreadCount',
+            'verdict',
+            'skippedWords',
+            'flaws'
+          ])
+          && data.readingMeta.keys().hasOnly([
+            'difficulty',
+            'targetWords',
+            'pronunciationScore',
+            'accuracyScore',
+            'pacingScore',
+            'skippedCount',
+            'misreadCount',
+            'verdict',
+            'skippedWords',
+            'flaws'
+          ])
+          && data.readingMeta.difficulty in ['everyday', 'storytelling', 'challenging']
+          && isBoundedNumber(data.readingMeta.targetWords, 10, 2000)
+          && isBoundedNumber(data.readingMeta.pronunciationScore, 0, 100)
+          && isBoundedNumber(data.readingMeta.accuracyScore, 0, 100)
+          && isBoundedNumber(data.readingMeta.pacingScore, 0, 100)
+          && isBoundedNumber(data.readingMeta.skippedCount, 0, 2000)
+          && isBoundedNumber(data.readingMeta.misreadCount, 0, 2000)
+          && isBoundedString(data.readingMeta.verdict, 1, 80)
+          && isStringList(data.readingMeta.skippedWords, 30)
+          && isMapList(data.readingMeta.flaws, 14)
+        ))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBrief(data, userId) {
+      return data.keys().hasAll([
+          'userId',
+          'topic',
+          'title',
+          'category',
+          'body',
+          'wordCount',
+          'keyWords',
+          'starterQuestions',
+          'counterQuestions',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'topic',
+          'title',
+          'category',
+          'body',
+          'wordCount',
+          'keyWords',
+          'starterQuestions',
+          'counterQuestions',
+          'createdAt'
+        ])
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && isValidId(data.userId)
+        && isBoundedString(data.topic, 1, 160)
+        && isBoundedString(data.title, 1, 180)
+        && isBoundedString(data.category, 1, 60)
+        && isBoundedString(data.body, 1, 12000)
+        && isBoundedNumber(data.wordCount, 0, 5000)
+        && isMapList(data.keyWords, 12)
+        && isStringList(data.starterQuestions, 6)
+        && isStringList(data.counterQuestions, 6)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPhrase(data, userId) {
+      return data.keys().hasAll([
+          'userId',
+          'phrase',
+          'meaning',
+          'source',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'phrase',
+          'meaning',
+          'source',
+          'createdAt'
+        ])
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && isValidId(data.userId)
+        && isBoundedString(data.phrase, 1, 240)
+        && isBoundedString(data.meaning, 1, 400)
+        && data.source in ['podcast', 'report', 'custom']
+        && data.createdAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName',
+            'preferredVoiceId',
+            'preferredPace',
+            'dailyGoalMinutes',
+            'theme',
+            'updatedAt'
+          ])
+          || incoming().diff(existing()).affectedKeys().hasOnly([
+            'xp',
+            'level',
+            'currentStreak',
+            'bestStreak',
+            'totalMinutes',
+            'totalSessions',
+            'lastPracticeDate',
+            'updatedAt'
+          ])
+        );
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /sessions/{sessionId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(sessionId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(sessionId)
+          && isValidSession(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(sessionId);
+      }
+
+      match /briefs/{briefId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(briefId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(briefId)
+          && isValidBrief(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(briefId);
+      }
+
+      match /phrases/{phraseId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(phraseId);
+        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(phraseId)
+          && isValidPhrase(incoming(), userId)
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(phraseId);
+      }
+    }
+  }
+}
