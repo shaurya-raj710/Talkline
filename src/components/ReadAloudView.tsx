@@ -577,21 +577,36 @@ export function ReadAloudView({ activeVoice, pace, onFinish }: ReadAloudViewProp
         throw new Error('No audio was captured. Please tap Start Reading and read aloud clearly.');
       }
 
-      const res = await fetch('/api/reading/judge', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          passageTitle: passage.title,
-          passageBody: passage.body,
-          targetWords: passage.wordCount,
-          difficulty: passage.difficulty,
-          durationSeconds: frozenDuration,
-          audioBase64,
-          mimeType,
-          browserTranscript: frozenTranscript,
-        }),
-        signal: controller.signal,
+      const payloadBody = JSON.stringify({
+        passageTitle: passage.title,
+        passageBody: passage.body,
+        targetWords: passage.wordCount,
+        difficulty: passage.difficulty,
+        durationSeconds: frozenDuration,
+        audioBase64,
+        mimeType,
+        browserTranscript: frozenTranscript,
       });
+
+      let res: Response | null = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        res = await fetch('/api/reading/judge', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payloadBody,
+          signal: controller.signal,
+        });
+        if (res.ok || ![502, 503, 504].includes(res.status) || attempt === 1) {
+          break;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 700));
+        if (!mountedRef.current || controller.signal.aborted) {
+          return;
+        }
+      }
+      if (!res) {
+        throw new Error('Could not judge your reading.');
+      }
       const rawText = await res.text();
       let data: Record<string, unknown> = {};
       try {

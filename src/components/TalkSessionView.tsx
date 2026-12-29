@@ -621,22 +621,36 @@ export function TalkSessionView({
     setNotice('');
 
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 60000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 50000);
     const spokenDuration = Math.max(15, elapsedSeconds);
+    const payloadBody = JSON.stringify({
+      mode,
+      topic,
+      interviewConfig: mode === 'interview' ? interviewConfig : undefined,
+      durationSeconds: spokenDuration,
+      turns: finalTurns,
+    });
 
     try {
-      const res = await fetch('/api/analyze', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode,
-          topic,
-          interviewConfig: mode === 'interview' ? interviewConfig : undefined,
-          durationSeconds: spokenDuration,
-          turns: finalTurns,
-        }),
-        signal: controller.signal,
-      });
+      let res: Response | null = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        res = await fetch('/api/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payloadBody,
+          signal: controller.signal,
+        });
+        if (res.ok || ![502, 503, 504].includes(res.status) || attempt === 1) {
+          break;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 700));
+        if (isUnmountedRef.current || controller.signal.aborted) {
+          return;
+        }
+      }
+      if (!res) {
+        throw new Error('Could not score your session.');
+      }
       const rawText = await res.text();
       let data: Record<string, unknown> = {};
       try {

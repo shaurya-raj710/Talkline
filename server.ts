@@ -258,6 +258,7 @@ function formatError(err: unknown): { status: number; message: string } {
       ? Number((err as { status?: unknown }).status)
       : undefined;
   const raw = err instanceof Error ? err.message : String(err);
+  const errName = err instanceof Error ? err.name : '';
   console.error('[talkline-api]', status ?? 'unknown', raw.slice(0, 240));
 
   const isAuthError =
@@ -275,6 +276,12 @@ function formatError(err: unknown): { status: number; message: string } {
     return {
       status: 429,
       message: 'API quota reached for right now. Please try again in a moment.',
+    };
+  }
+  if (errName === 'AbortError' || errName === 'TimeoutError' || status === 408 || status === 504 || /timeout|timed out|aborted/i.test(raw)) {
+    return {
+      status: 504,
+      message: 'Report generation took too long upstream. Please tap retry — it usually finishes right away.',
     };
   }
   if (status === 503 || /UNAVAILABLE|overloaded|high demand/i.test(raw)) {
@@ -310,14 +317,22 @@ function isTransientModelError(err: unknown): boolean {
       ? Number((err as { status?: unknown }).status)
       : undefined;
   const raw = err instanceof Error ? err.message : String(err);
+  const errName = err instanceof Error ? err.name : '';
   return (
     isRateLimitError(err) ||
+    errName === 'AbortError' ||
+    errName === 'TimeoutError' ||
+    status === 408 ||
     status === 500 ||
     status === 502 ||
     status === 503 ||
     status === 504 ||
-    /UNAVAILABLE|overloaded|high demand|timeout|ECONNRESET|temporarily/i.test(raw)
+    /UNAVAILABLE|overloaded|high demand|timeout|timed out|aborted|ECONNRESET|temporarily/i.test(raw)
   );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 type TextInteractionParams = Omit<
@@ -333,7 +348,39 @@ function markHeliumCooldown(err: unknown) {
   heliumCooldownUntilMs = Date.now() + durationMs;
 }
 
-async function runTextInteraction(params: TextInteractionParams, preferFast = false) {
+async function runFastWithRetry(params: TextInteractionParams, timeoutMs: number) {
+  try {
+    return await getAi().interactions.create(
+      {
+        ...params,
+        model: 'gemini-3.5-flash-lite',
+        stream: false,
+        store: false,
+      },
+      { maxRetries: 0, timeout: timeoutMs }
+    );
+  } catch (err) {
+    if (!isTransientModelError(err)) {
+      throw err;
+    }
+    await sleep(450);
+    return await getAi().interactions.create(
+      {
+        ...params,
+        model: 'gemini-3.5-flash-lite',
+        stream: false,
+        store: false,
+      },
+      { maxRetries: 0, timeout: timeoutMs }
+    );
+  }
+}
+
+async function runTextInteraction(
+  params: TextInteractionParams,
+  preferFast = false,
+  timeoutMs = 18000
+) {
   const activeKey = getCurrentApiKey();
   if (heliumCooldownKey !== activeKey) {
     heliumCooldownKey = activeKey;
@@ -349,36 +396,47 @@ async function runTextInteraction(params: TextInteractionParams, preferFast = fa
           stream: false,
           store: false,
         },
-        { maxRetries: 0 }
+        { maxRetries: 0, timeout: timeoutMs }
       );
     } catch (fastErr) {
       if (!isTransientModelError(fastErr)) {
         throw fastErr;
       }
-      console.warn('[talkline-api] gemini-3.5-flash-lite transient error, trying gemini-helium fallback');
+      if (Date.now() >= heliumCooldownUntilMs) {
+        console.warn('[talkline-api] gemini-3.5-flash-lite transient error, trying gemini-helium fallback');
+        try {
+          return await getAi().interactions.create(
+            {
+              ...params,
+              model: 'gemini-helium',
+              generation_config: { thinking_level: 'minimal' },
+              stream: false,
+              store: false,
+            },
+            { maxRetries: 0, timeout: Math.min(timeoutMs, 15000) }
+          );
+        } catch (heliumErr) {
+          if (!isTransientModelError(heliumErr)) {
+            throw heliumErr;
+          }
+          markHeliumCooldown(heliumErr);
+        }
+      }
+      await sleep(450);
       return await getAi().interactions.create(
         {
           ...params,
-          model: 'gemini-helium',
-          generation_config: { thinking_level: 'minimal' },
+          model: 'gemini-3.5-flash-lite',
           stream: false,
           store: false,
         },
-        { maxRetries: 0 }
+        { maxRetries: 0, timeout: timeoutMs }
       );
     }
   }
 
   if (Date.now() < heliumCooldownUntilMs) {
-    return await getAi().interactions.create(
-      {
-        ...params,
-        model: 'gemini-3.5-flash-lite',
-        stream: false,
-        store: false,
-      },
-      { maxRetries: 1 }
-    );
+    return await runFastWithRetry(params, timeoutMs);
   }
 
   try {
@@ -390,7 +448,7 @@ async function runTextInteraction(params: TextInteractionParams, preferFast = fa
         stream: false,
         store: false,
       },
-      { maxRetries: 0 }
+      { maxRetries: 0, timeout: Math.min(timeoutMs, 16000) }
     );
   } catch (err) {
     if (!isTransientModelError(err)) {
@@ -398,15 +456,7 @@ async function runTextInteraction(params: TextInteractionParams, preferFast = fa
     }
     markHeliumCooldown(err);
     console.warn('[talkline-api] gemini-helium unavailable/limited, cooling down & falling back to gemini-3.5-flash-lite');
-    return await getAi().interactions.create(
-      {
-        ...params,
-        model: 'gemini-3.5-flash-lite',
-        stream: false,
-        store: false,
-      },
-      { maxRetries: 1 }
-    );
+    return await runFastWithRetry(params, timeoutMs);
   }
 }
 
@@ -826,57 +876,61 @@ app.post('/api/analyze', async (req: Request, res: Response) => {
       '- corrections (array of 0-5 objects { said, better, why } quoting real awkward answers from them if present, or useful upgrade answers if very short)',
     ].join('\n');
 
-    const interaction = await runTextInteraction({
-      input: prompt,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: {
-          type: 'object',
-          properties: {
-            overallScore: { type: 'integer' },
-            flowScore: { type: 'integer' },
-            vocabScore: { type: 'integer' },
-            grammarScore: { type: 'integer' },
-            confidenceScore: { type: 'integer' },
-            depthScore: { type: 'integer' },
-            structureScore: { type: 'integer' },
-            verdict: { type: 'string' },
-            summary: { type: 'string' },
-            strengths: { type: 'array', items: { type: 'string' } },
-            improvements: { type: 'array', items: { type: 'string' } },
-            tomorrowFocus: { type: 'string' },
-            corrections: {
-              type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  said: { type: 'string' },
-                  better: { type: 'string' },
-                  why: { type: 'string' },
+    const interaction = await runTextInteraction(
+      {
+        input: prompt,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              overallScore: { type: 'integer' },
+              flowScore: { type: 'integer' },
+              vocabScore: { type: 'integer' },
+              grammarScore: { type: 'integer' },
+              confidenceScore: { type: 'integer' },
+              depthScore: { type: 'integer' },
+              structureScore: { type: 'integer' },
+              verdict: { type: 'string' },
+              summary: { type: 'string' },
+              strengths: { type: 'array', items: { type: 'string' } },
+              improvements: { type: 'array', items: { type: 'string' } },
+              tomorrowFocus: { type: 'string' },
+              corrections: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    said: { type: 'string' },
+                    better: { type: 'string' },
+                    why: { type: 'string' },
+                  },
+                  required: ['said', 'better', 'why'],
                 },
-                required: ['said', 'better', 'why'],
               },
             },
+            required: [
+              'overallScore',
+              'flowScore',
+              'vocabScore',
+              'grammarScore',
+              'confidenceScore',
+              'depthScore',
+              'structureScore',
+              'verdict',
+              'summary',
+              'strengths',
+              'improvements',
+              'tomorrowFocus',
+              'corrections',
+            ],
           },
-          required: [
-            'overallScore',
-            'flowScore',
-            'vocabScore',
-            'grammarScore',
-            'confidenceScore',
-            'depthScore',
-            'structureScore',
-            'verdict',
-            'summary',
-            'strengths',
-            'improvements',
-            'tomorrowFocus',
-            'corrections',
-          ],
         },
       },
-    });
+      true,
+      18000
+    );
 
     const clampScore = (n: unknown, fallback = 50) => {
       const num = Number(n);
@@ -1228,31 +1282,40 @@ app.post('/api/reading/judge', async (req: Request, res: Response) => {
     // Step 1: High-accuracy verbatim transcription via gemini-3.5-transcribe if audio was recorded
     let spokenTranscript = browserTranscript;
     if (audioBase64) {
-      try {
-        const trans = await getAudioAi().interactions.create(
-          {
-            model: 'gemini-3.5-transcribe',
-            input: [
-              {
-                type: 'audio',
-                data: audioBase64,
-                mime_type: cleanMime,
-              },
-              {
-                type: 'text',
-                text: 'Transcribe every single word spoken verbatim, including stumbles, self-corrections, repeated words, mispronounced word approximations, and filler words like um/uh. Do not silently fix mistakes.',
-              },
-            ],
-            store: false,
-          },
-          { maxRetries: 0 }
-        );
-        const tText = sanitizeText(trans.output_text, 10000);
-        if (tText) {
-          spokenTranscript = tText;
+      const transcribeInput = [
+        {
+          type: 'audio' as const,
+          data: audioBase64,
+          mime_type: cleanMime,
+        },
+        {
+          type: 'text' as const,
+          text: 'Transcribe every single word spoken verbatim, including stumbles, self-corrections, repeated words, mispronounced word approximations, and filler words like um/uh. Do not silently fix mistakes.',
+        },
+      ];
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const trans = await getAudioAi().interactions.create(
+            {
+              model: 'gemini-3.5-transcribe',
+              input: transcribeInput,
+              store: false,
+            },
+            { maxRetries: 0, timeout: 18000 }
+          );
+          const tText = sanitizeText(trans.output_text, 10000);
+          if (tText) {
+            spokenTranscript = tText;
+          }
+          break;
+        } catch (transErr) {
+          if (attempt === 0 && isTransientModelError(transErr) && !browserTranscript) {
+            await sleep(400);
+            continue;
+          }
+          // Fallback to live browser transcript if transcribe call fails on this codec
+          break;
         }
-      } catch {
-        // Fallback to live browser transcript if transcribe call fails on this codec
       }
     }
 
@@ -1341,7 +1404,11 @@ app.post('/api/reading/judge', async (req: Request, res: Response) => {
     };
 
     let judgeRaw = '';
-    if (audioBase64 && Date.now() >= heliumCooldownUntilMs) {
+    if (
+      audioBase64 &&
+      audioBase64.length <= 6_500_000 &&
+      Date.now() >= heliumCooldownUntilMs
+    ) {
       try {
         const audioInteraction = await getAi().interactions.create(
           {
@@ -1357,7 +1424,7 @@ app.post('/api/reading/judge', async (req: Request, res: Response) => {
                 text: judgePrompt,
               },
             ],
-            generation_config: { thinking_level: 'low' },
+            generation_config: { thinking_level: 'minimal' },
             store: false,
             response_format: {
               type: 'text',
@@ -1365,27 +1432,31 @@ app.post('/api/reading/judge', async (req: Request, res: Response) => {
               schema: responseSchema,
             },
           },
-          { maxRetries: 0 }
+          { maxRetries: 0, timeout: 14000 }
         );
         judgeRaw = audioInteraction.output_text || '';
       } catch (audioErr) {
         if (isTransientModelError(audioErr)) {
           markHeliumCooldown(audioErr);
         }
-        // Retry with text + transcript only if model rejects specific browser audio mime/container or is unavailable
+        // Retry with fast text + verbatim transcript if model rejects browser audio or is busy
         judgeRaw = '';
       }
     }
 
     if (!judgeRaw) {
-      const textInteraction = await runTextInteraction({
-        input: judgePrompt,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: responseSchema,
+      const textInteraction = await runTextInteraction(
+        {
+          input: judgePrompt,
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: responseSchema,
+          },
         },
-      });
+        true,
+        18000
+      );
       judgeRaw = textInteraction.output_text || '';
     }
 
