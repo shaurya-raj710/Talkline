@@ -54,11 +54,44 @@ export function loadLocalState(): LocalState {
     const raw = localStorage.getItem(LOCAL_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<LocalState>;
+      const base = createDefaultProfile();
+      const rawProf: Partial<UserProfile> =
+        parsed.profile && typeof parsed.profile === 'object' ? parsed.profile : {};
+      const safeNum = (val: unknown, fallback: number, min = 0, max = 1000000) => {
+        const n = Number(val);
+        return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : fallback;
+      };
+      const profile: UserProfile = {
+        ...base,
+        userId: typeof rawProf.userId === 'string' && rawProf.userId ? rawProf.userId.slice(0, 80) : base.userId,
+        displayName:
+          typeof rawProf.displayName === 'string' && rawProf.displayName.trim()
+            ? rawProf.displayName.trim().slice(0, 80)
+            : base.displayName,
+        xp: safeNum(rawProf.xp, 0),
+        level: safeNum(rawProf.level, 1, 1, 50),
+        currentStreak: safeNum(rawProf.currentStreak, 0, 0, 5000),
+        bestStreak: safeNum(rawProf.bestStreak, 0, 0, 5000),
+        totalMinutes: safeNum(rawProf.totalMinutes, 0, 0, 1000000),
+        totalSessions: safeNum(rawProf.totalSessions, 0, 0, 100000),
+        lastPracticeDate: typeof rawProf.lastPracticeDate === 'string' ? rawProf.lastPracticeDate.slice(0, 16) : '',
+        preferredVoiceId:
+          typeof rawProf.preferredVoiceId === 'string' && rawProf.preferredVoiceId
+            ? rawProf.preferredVoiceId.slice(0, 64)
+            : base.preferredVoiceId,
+        preferredPace:
+          rawProf.preferredPace === 'calm' || rawProf.preferredPace === 'challenge'
+            ? rawProf.preferredPace
+            : 'natural',
+        dailyGoalMinutes: safeNum(rawProf.dailyGoalMinutes, 30, 5, 120),
+        theme: rawProf.theme === 'light' ? 'light' : 'dark',
+      };
+      const isObj = <T>(v: unknown): v is T => Boolean(v && typeof v === 'object' && !Array.isArray(v));
       return {
-        profile: { ...createDefaultProfile(), ...(parsed.profile || {}) },
-        sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
-        briefs: Array.isArray(parsed.briefs) ? parsed.briefs : [],
-        phrases: Array.isArray(parsed.phrases) ? parsed.phrases : [],
+        profile,
+        sessions: Array.isArray(parsed.sessions) ? parsed.sessions.filter(isObj<PracticeSession>).slice(0, 40) : [],
+        briefs: Array.isArray(parsed.briefs) ? parsed.briefs.filter(isObj<PodcastBrief>).slice(0, 20) : [],
+        phrases: Array.isArray(parsed.phrases) ? parsed.phrases.filter(isObj<SavedPhrase>).slice(0, 80) : [],
       };
     }
   } catch {
@@ -74,7 +107,13 @@ export function loadLocalState(): LocalState {
 
 export function saveLocalState(state: LocalState): void {
   try {
-    localStorage.setItem(LOCAL_KEY, JSON.stringify(state));
+    const bounded: LocalState = {
+      profile: state.profile,
+      sessions: state.sessions.slice(0, 40),
+      briefs: state.briefs.slice(0, 20),
+      phrases: state.phrases.slice(0, 80),
+    };
+    localStorage.setItem(LOCAL_KEY, JSON.stringify(bounded));
   } catch {
     // ignore storage quota errors
   }
@@ -88,6 +127,8 @@ export function computeNextStats(
   UserProfile,
   'xp' | 'level' | 'currentStreak' | 'bestStreak' | 'totalMinutes' | 'totalSessions' | 'lastPracticeDate'
 > {
+  const safeXp = Number.isFinite(xpEarned) ? Math.max(0, Math.min(2000, Math.round(xpEarned))) : 0;
+  const safeDur = Number.isFinite(durationSeconds) ? Math.max(0, Math.min(7200, durationSeconds)) : 0;
   const today = getTodayKey();
   const yesterday = getYesterdayKey();
   let nextStreak = profile.currentStreak;
@@ -98,17 +139,18 @@ export function computeNextStats(
   } else {
     nextStreak = 1;
   }
-  const nextXp = Math.min(1000000, profile.xp + xpEarned);
+  const baseXp = Number.isFinite(profile.xp) ? Math.max(0, profile.xp) : 0;
+  const nextXp = Math.min(1000000, baseXp + safeXp);
   const nextLevel = getLevelForXp(nextXp).level;
-  const addedMinutes = Math.max(1, Math.round(durationSeconds / 60));
+  const addedMinutes = safeXp === 0 && safeDur < 10 ? 0 : Math.max(1, Math.round(safeDur / 60));
 
   return {
     xp: nextXp,
     level: nextLevel,
     currentStreak: nextStreak,
-    bestStreak: Math.max(profile.bestStreak, nextStreak),
-    totalMinutes: profile.totalMinutes + addedMinutes,
-    totalSessions: profile.totalSessions + 1,
+    bestStreak: Math.max(profile.bestStreak || 0, nextStreak),
+    totalMinutes: Math.max(0, profile.totalMinutes || 0) + addedMinutes,
+    totalSessions: Math.max(0, profile.totalSessions || 0) + 1,
     lastPracticeDate: today,
   };
 }

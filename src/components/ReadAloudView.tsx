@@ -20,7 +20,11 @@ import {
   formatClock,
   getTodayKey,
 } from '../lib/constants';
-import { requestTtsAudio } from '../lib/audio';
+import {
+  requestTtsAudio,
+  speakBrowserVoice,
+  stopBrowserVoice,
+} from '../lib/audio';
 import type {
   PracticeSession,
   ReadingDifficulty,
@@ -129,6 +133,7 @@ export function ReadAloudView({ activeVoice, pace, onFinish }: ReadAloudViewProp
       sampleAudioRef.current.pause();
       sampleAudioRef.current.currentTime = 0;
     }
+    stopBrowserVoice();
     setSampleState('idle');
   };
 
@@ -213,6 +218,10 @@ export function ReadAloudView({ activeVoice, pace, onFinish }: ReadAloudViewProp
     if (customMode) {
       const clean = customBody.trim();
       const words = countWords(clean);
+      if (!/[a-zA-Z0-9]{2,}/.test(clean)) {
+        setErrorMsg('Please paste readable English sentences or words.');
+        return;
+      }
       if (words < 25) {
         setErrorMsg('Please paste at least 25 words to practice reading.');
         return;
@@ -236,6 +245,15 @@ export function ReadAloudView({ activeVoice, pace, onFinish }: ReadAloudViewProp
       setHasRecordedTake(false);
       lastBlobRef.current = null;
       window.scrollTo(0, 0);
+      return;
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setErrorMsg('You appear to be offline. Reconnect to generate a passage.');
+      return;
+    }
+    if (topic.trim() && !/[a-zA-Z0-9]{2,}/.test(topic.trim())) {
+      setErrorMsg('Please enter a readable topic using letters or numbers.');
       return;
     }
 
@@ -313,9 +331,10 @@ export function ReadAloudView({ activeVoice, pace, onFinish }: ReadAloudViewProp
     sampleAudioRef.current?.pause();
     setSampleState('loading');
     setErrorMsg('');
+    const firstSentences = passage.body.split(/(?<=[.!?])\s+/).slice(0, 3).join(' ').slice(0, 600);
+    const sampleText = firstSentences || passage.body.slice(0, 500);
     try {
-      const firstSentences = passage.body.split(/(?<=[.!?])\s+/).slice(0, 3).join(' ').slice(0, 600);
-      const audio = await requestTtsAudio(firstSentences || passage.body.slice(0, 500), activeVoice.id, pace);
+      const audio = await requestTtsAudio(sampleText, activeVoice.id, pace);
       if (sampleReqIdRef.current !== reqId || !mountedRef.current) {
         audio.pause();
         return;
@@ -327,15 +346,28 @@ export function ReadAloudView({ activeVoice, pace, onFinish }: ReadAloudViewProp
       audio.onerror = () => {
         if (sampleReqIdRef.current === reqId) {
           setSampleState('idle');
-          setErrorMsg('Reference audio could not play right now.');
+          setErrorMsg('Reference audio could not play in this browser.');
         }
       };
       await audio.play();
       if (sampleReqIdRef.current === reqId) setSampleState('playing');
     } catch (err) {
       if (sampleReqIdRef.current === reqId) {
-        setSampleState('idle');
-        setErrorMsg(err instanceof Error ? err.message : 'Could not load reference voice.');
+        const started = speakBrowserVoice(
+          sampleText,
+          activeVoice.gender,
+          pace,
+          () => {
+            if (sampleReqIdRef.current === reqId) setSampleState('playing');
+          },
+          () => {
+            if (sampleReqIdRef.current === reqId) setSampleState('idle');
+          }
+        );
+        if (!started) {
+          setSampleState('idle');
+          setErrorMsg(err instanceof Error ? err.message : 'Could not load reference voice.');
+        }
       }
     }
   };
@@ -440,12 +472,34 @@ export function ReadAloudView({ activeVoice, pace, onFinish }: ReadAloudViewProp
       setElapsedSeconds(0);
       setHasRecordedTake(false);
 
+      const micTrack = stream.getAudioTracks()[0];
+      if (micTrack) {
+        micTrack.onended = () => {
+          if (!mountedRef.current) return;
+          if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+            try {
+              recorderRef.current.stop();
+            } catch {
+              // ignore
+            }
+          }
+          cleanupRecordingHardware();
+          setRecState('idle');
+          setErrorMsg('Your microphone was disconnected. Reconnect it to continue recording.');
+        };
+      }
+
       const mime = pickSupportedRecorderMime();
       mimeTypeRef.current = mime || 'audio/webm';
-      const options: MediaRecorderOptions = mime
-        ? { mimeType: mime, audioBitsPerSecond: 24000 }
-        : { audioBitsPerSecond: 24000 };
-      const recorder = new MediaRecorder(stream, options);
+      let recorder: MediaRecorder;
+      try {
+        const options: MediaRecorderOptions = mime
+          ? { mimeType: mime, audioBitsPerSecond: 24000 }
+          : { audioBitsPerSecond: 24000 };
+        recorder = new MediaRecorder(stream, options);
+      } catch {
+        recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+      }
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) {
           chunksRef.current.push(ev.data);
@@ -548,7 +602,6 @@ export function ReadAloudView({ activeVoice, pace, onFinish }: ReadAloudViewProp
   const handleStopAndJudge = async () => {
     if (!passage || judging) return;
     setErrorMsg('');
-    setJudging(true);
 
     const frozenDuration = Math.max(5, elapsedSeconds);
     const frozenTranscript = `${finalTranscriptRef.current} ${interimTranscriptRef.current}`.trim();
@@ -558,6 +611,13 @@ export function ReadAloudView({ activeVoice, pace, onFinish }: ReadAloudViewProp
     if (audioBlob) {
       setHasRecordedTake(true);
     }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setErrorMsg('You appear to be offline. Your recording is kept — reconnect and tap Score My Take.');
+      return;
+    }
+
+    setJudging(true);
 
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 90000);

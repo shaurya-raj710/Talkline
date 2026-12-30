@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { Play, Square, Check } from 'lucide-react';
 import { VOICE_OPTIONS } from '../lib/constants';
-import { requestTtsAudio } from '../lib/audio';
+import {
+  requestTtsAudio,
+  speakBrowserVoice,
+  stopBrowserVoice,
+} from '../lib/audio';
 import { VoiceArt } from './VoiceArt';
 import type { SpeakingPace, VoiceGender } from '../types';
 
@@ -36,6 +40,7 @@ export function VoicesView({
       reqIdRef.current += 1;
       audioRef.current?.pause();
       audioRef.current = null;
+      stopBrowserVoice();
     };
   }, []);
 
@@ -45,10 +50,13 @@ export function VoicesView({
 
   const handlePreview = async (voiceId: string, text: string) => {
     setErrorMsg('');
-    if (playingId === voiceId && audioRef.current) {
+    if (playingId === voiceId) {
       reqIdRef.current += 1;
-      audioRef.current.pause();
-      audioRef.current.currentTime = 0;
+      if (audioRef.current) {
+        audioRef.current.pause();
+        audioRef.current.currentTime = 0;
+      }
+      stopBrowserVoice();
       setPlayingId(null);
       return;
     }
@@ -56,9 +64,11 @@ export function VoicesView({
     if (audioRef.current) {
       audioRef.current.pause();
     }
+    stopBrowserVoice();
     setPlayingId(null);
     setLoadingId(voiceId);
 
+    const voiceObj = VOICE_OPTIONS.find((v) => v.id === voiceId);
     try {
       const audio = await requestTtsAudio(text, voiceId, selectedPace);
       if (reqIdRef.current !== reqId) {
@@ -79,7 +89,20 @@ export function VoicesView({
       if (reqIdRef.current === reqId) setPlayingId(voiceId);
     } catch (err) {
       if (reqIdRef.current === reqId) {
-        setErrorMsg(err instanceof Error ? err.message : 'Could not load voice sample.');
+        const started = speakBrowserVoice(
+          text,
+          voiceObj?.gender || 'female',
+          selectedPace,
+          () => {
+            if (reqIdRef.current === reqId) setPlayingId(voiceId);
+          },
+          () => {
+            if (reqIdRef.current === reqId) setPlayingId(null);
+          }
+        );
+        if (!started) {
+          setErrorMsg(err instanceof Error ? err.message : 'Could not load voice sample.');
+        }
       }
     } finally {
       if (reqIdRef.current === reqId) setLoadingId(null);

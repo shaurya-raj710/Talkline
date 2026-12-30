@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { BookOpen, ArrowLeft, Mic, Play, Square, BookmarkPlus, Check, Loader2 } from 'lucide-react';
 import { PODCAST_TOPICS } from '../lib/constants';
-import { requestTtsAudio } from '../lib/audio';
+import {
+  requestTtsAudio,
+  speakBrowserVoice,
+  stopBrowserVoice,
+} from '../lib/audio';
 import type { PodcastBrief, SpeakingPace, VoiceOption } from '../types';
 
 interface PodcastViewProps {
@@ -66,6 +70,7 @@ export function PodcastView({
       readingAudioRef.current.pause();
       readingAudioRef.current.currentTime = 0;
     }
+    stopBrowserVoice();
     setIsReadingAloud(false);
     setLoadingReadAloud(false);
   };
@@ -73,6 +78,14 @@ export function PodcastView({
   const handleGenerateBrief = async (topicText: string, topicCategory: string) => {
     const clean = topicText.trim();
     if (!clean || generating) return;
+    if (!/[a-zA-Z0-9]{2,}/.test(clean)) {
+      setErrorMsg('Please enter a readable topic using letters or numbers.');
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setErrorMsg('You appear to be offline. Reconnect to write the brief.');
+      return;
+    }
     setErrorMsg('');
     setGenerating(true);
     setGeneratingTopic(clean);
@@ -148,12 +161,12 @@ export function PodcastView({
     readingAudioRef.current?.pause();
     setLoadingReadAloud(true);
     setErrorMsg('');
+    const snippet =
+      activeBrief.body
+        .split(/(?<=[.!?])\s+/)
+        .reduce((acc, s) => (acc.length + s.length < 900 ? (acc ? `${acc} ${s}` : s) : acc), '') ||
+      activeBrief.body.slice(0, 900);
     try {
-      const snippet =
-        activeBrief.body
-          .split(/(?<=[.!?])\s+/)
-          .reduce((acc, s) => (acc.length + s.length < 900 ? (acc ? `${acc} ${s}` : s) : acc), '') ||
-        activeBrief.body.slice(0, 900);
       const audio = await requestTtsAudio(snippet, activeVoice.id, pace);
       if (reqIdRef.current !== reqId) {
         audio.pause();
@@ -173,7 +186,20 @@ export function PodcastView({
       if (reqIdRef.current === reqId) setIsReadingAloud(true);
     } catch (err) {
       if (reqIdRef.current === reqId) {
-        setErrorMsg(err instanceof Error ? err.message : 'Could not read brief aloud.');
+        const started = speakBrowserVoice(
+          snippet,
+          activeVoice.gender,
+          pace,
+          () => {
+            if (reqIdRef.current === reqId) setIsReadingAloud(true);
+          },
+          () => {
+            if (reqIdRef.current === reqId) setIsReadingAloud(false);
+          }
+        );
+        if (!started) {
+          setErrorMsg(err instanceof Error ? err.message : 'Could not read brief aloud.');
+        }
       }
     } finally {
       if (reqIdRef.current === reqId) setLoadingReadAloud(false);

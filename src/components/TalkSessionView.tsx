@@ -21,8 +21,13 @@ import {
 } from '../lib/constants';
 import {
   PcmStreamPlayer,
+  audioElementFromBase64,
+  createInputAudioContext,
+  downsampleFloat32,
   float32ToBase64Pcm16,
   requestTtsAudio,
+  speakBrowserVoice,
+  stopBrowserVoice,
 } from '../lib/audio';
 import { VoiceArt } from './VoiceArt';
 import type {
@@ -135,6 +140,8 @@ export function TalkSessionView({
   const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const connectTimerRef = useRef<number | null>(null);
+  const liveOpenerTimerRef = useRef<number | null>(null);
+  const hasLiveAudioRef = useRef(false);
   const isUnmountedRef = useRef(false);
   const mutedRef = useRef(false);
   const pausedRef = useRef(false);
@@ -143,11 +150,17 @@ export function TalkSessionView({
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   const turnsRef = useRef<TranscriptTurn[]>([]);
   const ttsReqIdRef = useRef(0);
+  const liveRunIdRef = useRef(0);
+  const connModeRef = useRef<ConnectionMode>('live');
+  const turnAbortRef = useRef<AbortController | null>(null);
+  const ttsAbortRef = useRef<AbortController | null>(null);
+  const isSendingTurnRef = useRef(false);
   const isAnalyzingRef = useRef(false);
 
   mutedRef.current = muted;
   pausedRef.current = paused;
   turnsRef.current = turns;
+  connModeRef.current = connMode;
   isAnalyzingRef.current = isAnalyzing;
 
   const sessionStarted =
@@ -201,10 +214,45 @@ export function TalkSessionView({
     setTurns((prev) => [...prev, next]);
   };
 
+  const stopTurnSpeechAndRequests = () => {
+    ttsReqIdRef.current += 1;
+    turnAbortRef.current?.abort();
+    turnAbortRef.current = null;
+    ttsAbortRef.current?.abort();
+    ttsAbortRef.current = null;
+    if (ttsAudioRef.current) {
+      try {
+        ttsAudioRef.current.onended = null;
+        ttsAudioRef.current.onerror = null;
+        ttsAudioRef.current.pause();
+        ttsAudioRef.current.currentTime = 0;
+      } catch {
+        // ignore
+      }
+      ttsAudioRef.current = null;
+    }
+    stopBrowserVoice();
+    try {
+      recognitionRef.current?.stop();
+    } catch {
+      // ignore
+    }
+    recognitionRef.current = null;
+    isSendingTurnRef.current = false;
+    if (!isUnmountedRef.current) {
+      setDictating(false);
+      setIsSendingTurn(false);
+    }
+  };
+
   const cleanupLive = () => {
     if (connectTimerRef.current !== null) {
       window.clearTimeout(connectTimerRef.current);
       connectTimerRef.current = null;
+    }
+    if (liveOpenerTimerRef.current !== null) {
+      window.clearTimeout(liveOpenerTimerRef.current);
+      liveOpenerTimerRef.current = null;
     }
     const ws = wsRef.current;
     wsRef.current = null;
@@ -238,7 +286,10 @@ export function TalkSessionView({
       zeroGainRef.current = null;
     }
     if (micStreamRef.current) {
-      micStreamRef.current.getTracks().forEach((t) => t.stop());
+      micStreamRef.current.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
       micStreamRef.current = null;
     }
     if (inputCtxRef.current && inputCtxRef.current.state !== 'closed') {
@@ -253,14 +304,9 @@ export function TalkSessionView({
     isUnmountedRef.current = false;
     return () => {
       isUnmountedRef.current = true;
-      ttsReqIdRef.current += 1;
+      liveRunIdRef.current += 1;
       cleanupLive();
-      ttsAudioRef.current?.pause();
-      try {
-        recognitionRef.current?.stop();
-      } catch {
-        // ignore
-      }
+      stopTurnSpeechAndRequests();
     };
   }, []);
 
@@ -285,44 +331,116 @@ export function TalkSessionView({
     return `${existing} ${incoming}`;
   };
 
-  const startLiveSession = async () => {
+  const handleSwitchMode = (nextMode: ConnectionMode) => {
+    if (isAnalyzingRef.current || nextMode === connModeRef.current) return;
+    liveRunIdRef.current += 1;
+    flushDrafts();
     cleanupLive();
+    stopTurnSpeechAndRequests();
+    connModeRef.current = nextMode;
+    setConnMode(nextMode);
+    setLiveStatus('idle');
+    setNotice('');
+  };
+
+  const startLiveSession = async () => {
+    if (isAnalyzingRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setNotice('You appear to be offline. Reconnect to start Live Voice.');
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setNotice('Live microphone is not supported in this browser. Use Tap & Type below.');
+      setConnMode('turn');
+      connModeRef.current = 'turn';
+      return;
+    }
+
+    const runId = ++liveRunIdRef.current;
+    stopTurnSpeechAndRequests();
+    cleanupLive();
+    connModeRef.current = 'live';
+    setConnMode('live');
     setNotice('');
     setLiveStatus('connecting');
-    setConnMode('live');
+    hasLiveAudioRef.current = false;
+
+    // Create & unlock PCM player synchronously inside the click gesture so Safari/Chrome never keep it suspended
+    const player = new PcmStreamPlayer();
+    player.unlock();
+    player.onSpeakingChange = (speaking) => {
+      if (isUnmountedRef.current || liveRunIdRef.current !== runId || connModeRef.current !== 'live') {
+        return;
+      }
+      setLiveStatus((prev) => {
+        if (prev === 'error' || prev === 'idle') return prev;
+        return speaking ? 'speaking' : 'listening';
+      });
+    };
+    playerRef.current = player;
 
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      if (isUnmountedRef.current) {
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+      } catch (constraintErr) {
+        if (
+          constraintErr instanceof Error &&
+          (constraintErr.name === 'NotAllowedError' || constraintErr.name === 'PermissionDeniedError')
+        ) {
+          throw constraintErr;
+        }
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+
+      if (isUnmountedRef.current || liveRunIdRef.current !== runId || connModeRef.current !== 'live') {
         stream.getTracks().forEach((t) => t.stop());
+        player.dispose();
+        if (playerRef.current === player) playerRef.current = null;
         return;
       }
       micStreamRef.current = stream;
 
-      const player = new PcmStreamPlayer();
-      player.onSpeakingChange = (speaking) => {
-        if (isUnmountedRef.current) return;
-        setLiveStatus((prev) => {
-          if (prev === 'error' || prev === 'idle') return prev;
-          return speaking ? 'speaking' : 'listening';
-        });
-      };
-      playerRef.current = player;
+      const micTrack = stream.getAudioTracks()[0];
+      if (micTrack) {
+        micTrack.onended = () => {
+          if (isUnmountedRef.current || liveRunIdRef.current !== runId) return;
+          liveRunIdRef.current += 1;
+          flushDrafts();
+          cleanupLive();
+          setLiveStatus('idle');
+          setNotice('Your microphone was disconnected. Reconnect it or continue with Tap & Type.');
+        };
+      }
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${proto}//${window.location.host}/live`);
       wsRef.current = ws;
 
       connectTimerRef.current = window.setTimeout(() => {
-        if (wsRef.current !== ws || isUnmountedRef.current) return;
+        if (
+          wsRef.current !== ws ||
+          isUnmountedRef.current ||
+          liveRunIdRef.current !== runId
+        ) {
+          return;
+        }
+        liveRunIdRef.current += 1;
         setNotice('Live voice took too long to connect. Switched to Tap & Type below.');
-        setLiveStatus('error');
+        setLiveStatus('idle');
         cleanupLive();
+        connModeRef.current = 'turn';
         setConnMode('turn');
-      }, 12000);
+      }, 11000);
 
       ws.onopen = () => {
-        if (wsRef.current !== ws) return;
+        if (wsRef.current !== ws || liveRunIdRef.current !== runId) return;
         ws.send(
           JSON.stringify({
             type: 'start',
@@ -338,7 +456,14 @@ export function TalkSessionView({
       };
 
       ws.onmessage = (event) => {
-        if (wsRef.current !== ws || isUnmountedRef.current) return;
+        if (
+          wsRef.current !== ws ||
+          isUnmountedRef.current ||
+          liveRunIdRef.current !== runId ||
+          connModeRef.current !== 'live'
+        ) {
+          return;
+        }
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === 'ready') {
@@ -347,11 +472,12 @@ export function TalkSessionView({
               connectTimerRef.current = null;
             }
             setLiveStatus('listening');
-            const inputCtx = new AudioContext({ sampleRate: 16000 });
+            const inputCtx = createInputAudioContext(16000);
             inputCtxRef.current = inputCtx;
             if (inputCtx.state === 'suspended') {
               void inputCtx.resume();
             }
+            const actualSampleRate = inputCtx.sampleRate || 16000;
             const source = inputCtx.createMediaStreamSource(stream);
             const processor = inputCtx.createScriptProcessor(4096, 1, 1);
             // Route through a zero-gain node so audio processing runs without speaker echo
@@ -360,17 +486,52 @@ export function TalkSessionView({
             processorRef.current = processor;
             zeroGainRef.current = zeroGain;
 
+            const readyAtMs = Date.now();
             processor.onaudioprocess = (e) => {
-              if (mutedRef.current || pausedRef.current) return;
+              if (
+                mutedRef.current ||
+                pausedRef.current ||
+                liveRunIdRef.current !== runId ||
+                connModeRef.current !== 'live'
+              ) {
+                return;
+              }
+              // Give opener 650ms headroom so initial room click doesn't cut off the greeting
+              if (Date.now() - readyAtMs < 650) return;
               if (ws.readyState !== WebSocket.OPEN) return;
-              const pcmBase64 = float32ToBase64Pcm16(e.inputBuffer.getChannelData(0));
+              const rawChannel = e.inputBuffer.getChannelData(0);
+              const pcm16k = downsampleFloat32(rawChannel, actualSampleRate, 16000);
+              const pcmBase64 = float32ToBase64Pcm16(pcm16k);
               ws.send(JSON.stringify({ type: 'audio', data: pcmBase64 }));
             };
 
             source.connect(processor);
             processor.connect(zeroGain);
             zeroGain.connect(inputCtx.destination);
+
+            // Detect silent-text live voice stream so user never stares wondering why audio didn't play
+            if (liveOpenerTimerRef.current !== null) {
+              window.clearTimeout(liveOpenerTimerRef.current);
+            }
+            liveOpenerTimerRef.current = window.setTimeout(() => {
+              if (
+                liveRunIdRef.current !== runId ||
+                isUnmountedRef.current ||
+                hasLiveAudioRef.current ||
+                connModeRef.current !== 'live'
+              ) {
+                return;
+              }
+              setNotice(
+                'Live voice audio seems delayed or muted by your browser. Tap the speaker icon on any message to hear it, or switch to Tap & Type.'
+              );
+            }, 8000);
           } else if (msg.type === 'audio' && msg.data) {
+            hasLiveAudioRef.current = true;
+            if (liveOpenerTimerRef.current !== null) {
+              window.clearTimeout(liveOpenerTimerRef.current);
+              liveOpenerTimerRef.current = null;
+            }
             player.enqueue(msg.data);
           } else if (msg.type === 'inputTranscript' && msg.text) {
             draftUserRef.current = joinTranscriptChunk(draftUserRef.current, msg.text).trimStart();
@@ -393,10 +554,12 @@ export function TalkSessionView({
             cleanupLive();
             setLiveStatus('idle');
           } else if (msg.type === 'error') {
+            liveRunIdRef.current += 1;
             setNotice(msg.message || 'Live voice could not connect. Switched to Tap & Type.');
-            setLiveStatus('error');
+            setLiveStatus('idle');
             flushDrafts();
             cleanupLive();
+            connModeRef.current = 'turn';
             setConnMode('turn');
           }
         } catch {
@@ -405,35 +568,103 @@ export function TalkSessionView({
       };
 
       ws.onerror = () => {
-        if (wsRef.current !== ws || isUnmountedRef.current) return;
-        setNotice('Live voice stream unavailable right now. Use Tap & Type mode below.');
-        setLiveStatus('error');
+        if (wsRef.current !== ws || isUnmountedRef.current || liveRunIdRef.current !== runId) return;
+        liveRunIdRef.current += 1;
+        setNotice('Live voice stream unavailable right now. Switched to Tap & Type below.');
+        setLiveStatus('idle');
         flushDrafts();
         cleanupLive();
+        connModeRef.current = 'turn';
         setConnMode('turn');
       };
 
       ws.onclose = () => {
-        if (wsRef.current !== ws || isUnmountedRef.current) return;
+        if (wsRef.current !== ws || isUnmountedRef.current || liveRunIdRef.current !== runId) return;
         flushDrafts();
         cleanupLive();
         setLiveStatus((prev) => (prev === 'error' ? 'error' : 'idle'));
       };
     } catch {
-      if (isUnmountedRef.current) return;
+      if (isUnmountedRef.current || liveRunIdRef.current !== runId) return;
+      liveRunIdRef.current += 1;
       setNotice('Microphone permission was blocked. You can still practice using Tap & Type below.');
-      setLiveStatus('error');
+      setLiveStatus('idle');
       cleanupLive();
+      connModeRef.current = 'turn';
       setConnMode('turn');
     }
   };
 
-  const playCoachWav = async (text: string) => {
+  const playCoachWav = async (
+    text: string,
+    options?: {
+      preloadedBase64?: string;
+      preloadedMime?: string;
+      allowInLiveMode?: boolean;
+      fallbackNote?: string;
+    }
+  ) => {
     const reqId = ++ttsReqIdRef.current;
+    if (ttsAbortRef.current) {
+      ttsAbortRef.current.abort();
+    }
+    const ttsController = new AbortController();
+    ttsAbortRef.current = ttsController;
+
+    if (ttsAudioRef.current) {
+      ttsAudioRef.current.pause();
+      ttsAudioRef.current = null;
+    }
+    stopBrowserVoice();
+
+    if (options?.allowInLiveMode) {
+      playerRef.current?.stop();
+    }
+
+    const canPlayHere = () =>
+      reqId === ttsReqIdRef.current &&
+      !isUnmountedRef.current &&
+      !isAnalyzingRef.current &&
+      (options?.allowInLiveMode || connModeRef.current === 'turn');
+
+    const tryFallbackVoice = (reason?: string) => {
+      if (!canPlayHere()) return;
+      const started = speakBrowserVoice(
+        text,
+        activeVoice.gender,
+        pace,
+        () => {
+          if (reqId === ttsReqIdRef.current && !isUnmountedRef.current) {
+            setLiveStatus('speaking');
+          }
+        },
+        () => {
+          if (reqId === ttsReqIdRef.current && !isUnmountedRef.current) {
+            setLiveStatus('idle');
+          }
+        }
+      );
+      if (started && reason) {
+        setNotice(reason);
+      } else if (!started && reason) {
+        setNotice('Tap the speaker icon on the message to hear it.');
+      }
+    };
+
     try {
-      ttsAudioRef.current?.pause();
-      const audio = await requestTtsAudio(text, activeVoice.id, pace);
-      if (reqId !== ttsReqIdRef.current || isUnmountedRef.current || isAnalyzingRef.current) {
+      let audio: HTMLAudioElement;
+      if (options?.preloadedBase64) {
+        const cacheKey = `${activeVoice.id}|${pace}|${text}`;
+        audio = audioElementFromBase64(
+          options.preloadedBase64,
+          options.preloadedMime || 'audio/wav',
+          cacheKey
+        );
+      } else {
+        audio = await requestTtsAudio(text, activeVoice.id, pace, ttsController.signal);
+      }
+
+      if (!canPlayHere()) {
         audio.pause();
         return;
       }
@@ -447,30 +678,61 @@ export function TalkSessionView({
       audio.onerror = () => {
         if (reqId === ttsReqIdRef.current && !isUnmountedRef.current) {
           setLiveStatus('idle');
+          tryFallbackVoice('Using device backup voice.');
         }
       };
       await audio.play();
-    } catch {
-      if (reqId === ttsReqIdRef.current && !isUnmountedRef.current) {
+    } catch (err) {
+      if (!canPlayHere()) return;
+      if (err instanceof DOMException && err.name === 'NotAllowedError') {
         setLiveStatus('idle');
+        setNotice('Browser blocked automatic sound — tap the speaker button on the reply to play it.');
+        return;
       }
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setLiveStatus('idle');
+        return;
+      }
+      const msg = err instanceof Error ? err.message : '';
+      if (/cancelled/i.test(msg)) {
+        setLiveStatus('idle');
+        return;
+      }
+      setLiveStatus('idle');
+      tryFallbackVoice(
+        options?.fallbackNote || 'Using device voice while cloud voice catches up.'
+      );
     }
   };
 
   const sendTurnMessage = async (text?: string) => {
-    if (isSendingTurn) return;
+    if (isSendingTurnRef.current || isAnalyzingRef.current) return;
     const message = (text ?? typedText).trim();
     if (text === undefined && !message) return;
 
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setNotice('You appear to be offline. Reconnect to continue talking.');
+      return;
+    }
+
+    const requestMode = connModeRef.current;
     setNotice('');
     if (message) {
       appendTurn('user', message);
       setTypedText('');
     }
+    isSendingTurnRef.current = true;
     setIsSendingTurn(true);
 
+    // Stop any previous audio cleanly before fetching next turn
+    ttsReqIdRef.current += 1;
+    ttsAudioRef.current?.pause();
+    stopBrowserVoice();
+
+    turnAbortRef.current?.abort();
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 40000);
+    turnAbortRef.current = controller;
+    const timer = window.setTimeout(() => controller.abort(), 32000);
     try {
       const res = await fetch('/api/talk/turn', {
         method: 'POST',
@@ -479,7 +741,9 @@ export function TalkSessionView({
           mode,
           topic,
           pace,
+          voiceId: activeVoice.id,
           voiceName: activeVoice.name,
+          includeAudio: true,
           briefSummary: brief ? brief.body.slice(0, 2800) : '',
           interviewConfig: mode === 'interview' ? interviewConfig : undefined,
           userMessage: message,
@@ -488,7 +752,13 @@ export function TalkSessionView({
         signal: controller.signal,
       });
       const rawText = await res.text();
-      let data: { error?: string; reply?: string } = {};
+      let data: {
+        error?: string;
+        reply?: string;
+        audioBase64?: string;
+        mimeType?: string;
+        voiceFallbackReason?: string;
+      } = {};
       try {
         data = JSON.parse(rawText);
       } catch {
@@ -497,14 +767,29 @@ export function TalkSessionView({
       if (!res.ok) {
         throw new Error(data.error || 'Could not get a reply.');
       }
-      if (data.reply && !isUnmountedRef.current) {
+      if (controller.signal.aborted || isUnmountedRef.current || connModeRef.current !== requestMode) {
+        return;
+      }
+      if (data.reply) {
         appendTurn('coach', data.reply);
-        await playCoachWav(data.reply);
-      } else if (!isUnmountedRef.current) {
+        if (data.audioBase64) {
+          await playCoachWav(data.reply, {
+            preloadedBase64: data.audioBase64,
+            preloadedMime: data.mimeType || 'audio/wav',
+          });
+        } else {
+          // Server timed out/rate-limited TTS: try client browser speech immediately so zero silence
+          await playCoachWav(data.reply, {
+            fallbackNote: data.voiceFallbackReason
+              ? 'Speaking with device voice right now.'
+              : undefined,
+          });
+        }
+      } else {
         setNotice('No reply came back that turn. Please try speaking or sending again.');
       }
     } catch (err) {
-      if (!isUnmountedRef.current) {
+      if (!isUnmountedRef.current && !controller.signal.aborted) {
         setNotice(
           err instanceof DOMException && err.name === 'AbortError'
             ? 'Reply timed out. Try sending again.'
@@ -516,6 +801,7 @@ export function TalkSessionView({
     } finally {
       window.clearTimeout(timer);
       if (!isUnmountedRef.current) {
+        isSendingTurnRef.current = false;
         setIsSendingTurn(false);
       }
     }
@@ -536,6 +822,11 @@ export function TalkSessionView({
       setNotice('Voice dictation is not supported in this browser. Type your reply below.');
       return;
     }
+    // Silence coach speech cleanly before starting dictation so mic doesn't transcribe coach playback
+    ttsReqIdRef.current += 1;
+    ttsAudioRef.current?.pause();
+    stopBrowserVoice();
+    setLiveStatus('idle');
     const rec = new Ctor();
     rec.continuous = false;
     rec.interimResults = true;
@@ -574,6 +865,10 @@ export function TalkSessionView({
 
   const handleFinishSession = async () => {
     if (isAnalyzing) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setNotice('You appear to be offline. Reconnect to score your session.');
+      return;
+    }
     setPaused(true);
 
     // Synchronously snapshot existing turns + any unflushed live drafts BEFORE cleanup
@@ -608,15 +903,10 @@ export function TalkSessionView({
       setTurns(finalTurns);
     }
 
-    ttsReqIdRef.current += 1;
+    liveRunIdRef.current += 1;
     cleanupLive();
+    stopTurnSpeechAndRequests();
     setLiveStatus('idle');
-    ttsAudioRef.current?.pause();
-    try {
-      recognitionRef.current?.stop();
-    } catch {
-      // ignore
-    }
     setIsAnalyzing(true);
     setNotice('');
 
@@ -768,9 +1058,19 @@ export function TalkSessionView({
 
             <button
               type="button"
-              onClick={() => setPaused((p) => !p)}
+              onClick={() => {
+                setPaused((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    playerRef.current?.stop();
+                    ttsAudioRef.current?.pause();
+                    stopBrowserVoice();
+                  }
+                  return next;
+                });
+              }}
               disabled={isAnalyzing}
-              className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold rounded-lg border border-[#D4CFC2] dark:border-[#2E2E2E] text-[#111111] dark:text-[#F4F3EE] hover:border-[#FFD400]"
+              className="inline-flex items-center gap-1.5 px-4 py-2.5 text-xs font-bold rounded-lg border border-[#D4CFC2] dark:border-[#2E2E2E] text-[#111111] dark:text-[#F4F3EE] hover:border-[#FFD400] disabled:opacity-50"
             >
               {paused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
               <span>{paused ? 'Resume' : 'Pause'}</span>
@@ -802,13 +1102,9 @@ export function TalkSessionView({
         <div className="inline-flex items-center p-1 rounded-xl bg-[#EAE6DC] dark:bg-[#171717] border border-[#D8D4C8] dark:border-[#282828]">
           <button
             type="button"
-            onClick={() => {
-              if (connMode !== 'live') {
-                ttsAudioRef.current?.pause();
-                setConnMode('live');
-              }
-            }}
-            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors ${
+            disabled={isAnalyzing}
+            onClick={() => handleSwitchMode('live')}
+            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors disabled:opacity-50 ${
               connMode === 'live'
                 ? 'bg-[#FFD400] text-[#080808]'
                 : 'text-[#55534D] dark:text-[#A9A79F]'
@@ -818,13 +1114,9 @@ export function TalkSessionView({
           </button>
           <button
             type="button"
-            onClick={() => {
-              flushDrafts();
-              cleanupLive();
-              setLiveStatus('idle');
-              setConnMode('turn');
-            }}
-            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors ${
+            disabled={isAnalyzing}
+            onClick={() => handleSwitchMode('turn')}
+            className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors disabled:opacity-50 ${
               connMode === 'turn'
                 ? 'bg-[#FFD400] text-[#080808]'
                 : 'text-[#55534D] dark:text-[#A9A79F]'
@@ -941,6 +1233,7 @@ export function TalkSessionView({
                   <button
                     type="button"
                     onClick={() => {
+                      liveRunIdRef.current += 1;
                       flushDrafts();
                       cleanupLive();
                       setLiveStatus('idle');
@@ -994,7 +1287,9 @@ export function TalkSessionView({
             <button
               type="button"
               onClick={() => {
+                liveRunIdRef.current += 1;
                 cleanupLive();
+                stopTurnSpeechAndRequests();
                 onExit();
               }}
               className="text-xs font-semibold text-[#5E5B54] dark:text-[#9F9D95] hover:text-[#111111] dark:hover:text-[#F4F3EE]"
@@ -1029,9 +1324,23 @@ export function TalkSessionView({
                 key={turn.id}
                 className={turn.speaker === 'user' ? 'text-right' : 'text-left'}
               >
-                <div className="text-[11px] font-semibold text-[#66635B] dark:text-[#8E8C85] mb-1">
-                  {turn.speaker === 'user' ? 'You' : activeVoice.name}
-                  {turn.isQuestion ? ' · Counter-question' : ''}
+                <div className="text-[11px] font-semibold text-[#66635B] dark:text-[#8E8C85] mb-1 flex items-center gap-2">
+                  <span className={turn.speaker === 'user' ? 'ml-auto' : ''}>
+                    {turn.speaker === 'user' ? 'You' : activeVoice.name}
+                    {turn.isQuestion ? ' · Counter-question' : ''}
+                  </span>
+                  {turn.speaker === 'coach' && (
+                    <button
+                      type="button"
+                      onClick={() => void playCoachWav(turn.text, { allowInLiveMode: true })}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#A67C00] dark:text-[#FFD400] hover:underline"
+                      title={`Hear ${activeVoice.name} say this again`}
+                      aria-label={`Play ${activeVoice.name} audio`}
+                    >
+                      <Volume2 className="w-3 h-3" />
+                      <span>Play</span>
+                    </button>
+                  )}
                 </div>
                 <div
                   className={`inline-block max-w-[88%] px-4 py-3 rounded-2xl text-sm leading-relaxed text-left ${

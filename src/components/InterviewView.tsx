@@ -50,8 +50,9 @@ export function InterviewView({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!topic.trim()) {
-      setErrorMsg('Please enter the interview role or topic first.');
+    const cleanTopic = topic.trim();
+    if (!cleanTopic || !/[a-zA-Z0-9]{2,}/.test(cleanTopic)) {
+      setErrorMsg('Please enter a readable interview role or topic first.');
       return;
     }
     setErrorMsg('');
