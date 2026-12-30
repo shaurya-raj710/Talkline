@@ -1,0 +1,16 @@
+{
+  "name": "Talkline — Daily English Speaking Practice Studio",
+  "short_name": "Talkline",
+  "description": "Practice speaking English daily with Talkline. Real-time voice talks, podcast debates, mock interviews, read-aloud pronunciation checks, and fluency reports.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#080808",
+  "theme_color": "#080808",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

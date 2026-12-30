@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+Disallow: /api/
+
+Sitemap: https://talkline-g3ds.onrender.com/sitemap.xml

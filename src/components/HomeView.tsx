@@ -220,7 +220,7 @@ export function HomeView({
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-10 items-stretch pt-8 md:pt-12">
         <div className="lg:col-span-7 flex flex-col justify-center">
           <p className="text-xs font-semibold text-[#C92A22] dark:text-[#E6392E] tracking-wide mb-4">
-            Daily habit · 30 minutes out loud
+            Talkline · Daily habit · 30 minutes out loud
           </p>
           <h1 className="font-display text-[clamp(2.5rem,5vw,4.15rem)] font-extrabold leading-[1.03] tracking-[-0.03em] text-[#111111] dark:text-[#F4F3EE] max-w-xl">
             Speak every day. Lose the fumble.

@@ -42,6 +42,67 @@ import type {
   UserProfile,
 } from './types';
 
+const PUBLIC_VIEW_META: Record<
+  AppView,
+  { path: string | null; title: string; description: string }
+> = {
+  home: {
+    path: '/',
+    title: 'Talkline — Daily English Speaking Practice Studio',
+    description:
+      'Practice speaking English daily with Talkline. Real-time voice talks, podcast debates, mock interviews, read-aloud pronunciation checks, and fluency reports.',
+  },
+  podcast: {
+    path: '/podcast',
+    title: 'Talkline Podcast Room — 1,000-Word Briefs & Live Debates',
+    description:
+      'Read a focused 1,000-word briefing on Talkline, save key vocabulary, and jump straight into a live two-way podcast discussion.',
+  },
+  interview: {
+    path: '/interview',
+    title: 'Talkline Mock Interview — Realistic English Job Practice',
+    description:
+      'Run realistic 15, 20, or 30-minute mock interviews on Talkline tailored to your skills, difficulty level, and detailed hiring feedback.',
+  },
+  read: {
+    path: '/read',
+    title: 'Talkline Read Aloud — English Pronunciation & Pacing Check',
+    description:
+      'Read 300, 500, or 1,000-word passages aloud on Talkline to spot mispronounced words, skipped phrases, and speaking pace.',
+  },
+  voices: {
+    path: '/voices',
+    title: 'Talkline Voices — 10 Natural English Speaking Partners',
+    description:
+      'Audition 10 distinct Talkline voices and set your ideal speaking pace for calm conversations, debates, and mock interviews.',
+  },
+  progress: {
+    path: '/progress',
+    title: 'Talkline Progress — Fluency Reports, Streaks & Saved Phrases',
+    description:
+      'Track your daily English speaking streak, XP level, past session reports, and saved phrases in Talkline.',
+  },
+  talk: {
+    path: null,
+    title: 'Live Practice Session — Talkline',
+    description: 'Active live English speaking session in Talkline.',
+  },
+  report: {
+    path: null,
+    title: 'Session Fluency Report — Talkline',
+    description: 'Detailed English fluency and pronunciation report in Talkline.',
+  },
+};
+
+function getInitialViewFromPath(): AppView {
+  if (typeof window === 'undefined') return 'home';
+  const clean = window.location.pathname.replace(/\/+$/, '') || '/';
+  const match = (Object.entries(PUBLIC_VIEW_META) as [AppView, { path: string | null }][]).find(
+    ([, meta]) => meta.path === clean
+  );
+  return match ? match[0] : 'home';
+}
+
 function TalklineApp() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -51,7 +112,7 @@ function TalklineApp() {
   const [briefs, setBriefs] = useState<PodcastBrief[]>(() => loadLocalState().briefs);
   const [phrases, setPhrases] = useState<SavedPhrase[]>(() => loadLocalState().phrases);
 
-  const [view, setView] = useState<AppView>('home');
+  const [view, setView] = useState<AppView>(() => getInitialViewFromPath());
   const [activeMode, setActiveMode] = useState<SessionMode>('talk');
   const [activeTopic, setActiveTopic] = useState(DAILY_TALK_STARTERS[0]);
   const [activeBrief, setActiveBrief] = useState<PodcastBrief | null>(null);
@@ -69,6 +130,43 @@ function TalklineApp() {
       root.classList.remove('dark');
     }
   }, [profile.theme]);
+
+  // Keep page URL, <title>, meta descriptions, OpenGraph URL, and canonical link synced per view
+  useEffect(() => {
+    const effectiveView: AppView = view === 'report' && !activeReport ? 'progress' : view;
+    const meta = PUBLIC_VIEW_META[effectiveView];
+    if (meta.path && window.location.pathname !== meta.path) {
+      window.history.replaceState(null, '', meta.path);
+    }
+    document.title = meta.title;
+    const canonicalHref =
+      window.location.origin + (meta.path || window.location.pathname);
+
+    const setMeta = (selector: string, attr: 'name' | 'property', key: string, content: string) => {
+      let el = document.querySelector(selector) as HTMLMetaElement | null;
+      if (!el) {
+        el = document.createElement('meta');
+        el.setAttribute(attr, key);
+        document.head.appendChild(el);
+      }
+      el.setAttribute('content', content);
+    };
+
+    setMeta('meta[name="description"]', 'name', 'description', meta.description);
+    setMeta('meta[property="og:title"]', 'property', 'og:title', meta.title);
+    setMeta('meta[property="og:description"]', 'property', 'og:description', meta.description);
+    setMeta('meta[property="og:url"]', 'property', 'og:url', canonicalHref);
+    setMeta('meta[name="twitter:title"]', 'name', 'twitter:title', meta.title);
+    setMeta('meta[name="twitter:description"]', 'name', 'twitter:description', meta.description);
+
+    let canonical = document.querySelector('link[rel="canonical"]') as HTMLLinkElement | null;
+    if (!canonical) {
+      canonical = document.createElement('link');
+      canonical.setAttribute('rel', 'canonical');
+      document.head.appendChild(canonical);
+    }
+    canonical.setAttribute('href', canonicalHref);
+  }, [view, activeReport]);
 
   // Persist guest local state when signed out
   useEffect(() => {

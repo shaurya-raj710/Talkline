@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
+import fs from 'fs';
 import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -497,6 +498,90 @@ app.use((req, res, next) => {
     return largeAudioJson(req, res, next);
   }
   return defaultJson(req, res, next);
+});
+
+const SEO_ROUTES: Record<string, { title: string; description: string; priority: string }> = {
+  '/': {
+    title: 'Talkline — Daily English Speaking Practice Studio',
+    description:
+      'Practice speaking English daily with Talkline. Real-time voice talks, podcast debates, mock interviews, read-aloud pronunciation checks, and fluency reports.',
+    priority: '1.0',
+  },
+  '/podcast': {
+    title: 'Talkline Podcast Room — 1,000-Word Briefs & Live Debates',
+    description:
+      'Read a focused 1,000-word briefing on Talkline, save key vocabulary, and jump straight into a live two-way podcast discussion.',
+    priority: '0.8',
+  },
+  '/interview': {
+    title: 'Talkline Mock Interview — Realistic English Job Practice',
+    description:
+      'Run realistic 15, 20, or 30-minute mock interviews on Talkline tailored to your skills, difficulty level, and detailed hiring feedback.',
+    priority: '0.8',
+  },
+  '/read': {
+    title: 'Talkline Read Aloud — English Pronunciation & Pacing Check',
+    description:
+      'Read 300, 500, or 1,000-word passages aloud on Talkline to spot mispronounced words, skipped phrases, and speaking pace.',
+    priority: '0.8',
+  },
+  '/voices': {
+    title: 'Talkline Voices — 10 Natural English Speaking Partners',
+    description:
+      'Audition 10 distinct Talkline voices and set your ideal speaking pace for calm conversations, debates, and mock interviews.',
+    priority: '0.7',
+  },
+  '/progress': {
+    title: 'Talkline Progress — Fluency Reports, Streaks & Saved Phrases',
+    description:
+      'Track your daily English speaking streak, XP level, past session reports, and saved phrases in Talkline.',
+    priority: '0.6',
+  },
+};
+
+function getRequestOrigin(req: Request): string {
+  const forwardedHost = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+  const forwardedProto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+  if (forwardedHost) {
+    const scheme = forwardedHost.startsWith('localhost') || forwardedHost.startsWith('127.') ? 'http' : forwardedProto;
+    return `${scheme}://${forwardedHost}`;
+  }
+  const appUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (appUrl) return appUrl;
+  return 'https://talkline-g3ds.onrender.com';
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+app.get('/robots.txt', (req: Request, res: Response) => {
+  const origin = getRequestOrigin(req);
+  res.type('text/plain; charset=utf-8').send(
+    `User-agent: *\nAllow: /\nDisallow: /api/\n\nSitemap: ${origin}/sitemap.xml\n`
+  );
+});
+
+app.get('/sitemap.xml', (req: Request, res: Response) => {
+  const origin = getRequestOrigin(req);
+  const lastmod = new Date().toISOString().split('T')[0];
+  const urls = Object.entries(SEO_ROUTES)
+    .map(
+      ([routePath, meta]) => `  <url>
+    <loc>${origin}${routePath}</loc>
+    <lastmod>${lastmod}</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>${meta.priority}</priority>
+  </url>`
+    )
+    .join('\n');
+  res.type('application/xml; charset=utf-8').send(
+    `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`
+  );
 });
 
 app.get('/api/health', (_req: Request, res: Response) => {
@@ -1738,12 +1823,70 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
-    app.use(express.static(distPath));
+    const distHtmlPath = path.join(distPath, 'index.html');
+    let cachedDistHtml = '';
+    try {
+      cachedDistHtml = fs.readFileSync(distHtmlPath, 'utf8');
+    } catch {
+      cachedDistHtml = '';
+    }
+
+    app.use(express.static(distPath, { index: false }));
     app.get('*', (req, res) => {
       if (req.path.startsWith('/api/')) {
         return res.status(404).json({ error: 'API route not found.' });
       }
-      res.sendFile(path.join(distPath, 'index.html'));
+      if (!cachedDistHtml) {
+        return res.sendFile(distHtmlPath);
+      }
+      const origin = getRequestOrigin(req);
+      const cleanPath = req.path !== '/' ? req.path.replace(/\/+$/, '') : '/';
+      const routeMeta = SEO_ROUTES[cleanPath] || SEO_ROUTES['/'];
+      const canonicalUrl = `${origin}${cleanPath === '/' ? '/' : cleanPath}`;
+      const safeTitle = escapeHtmlAttr(routeMeta.title);
+      const safeDesc = escapeHtmlAttr(routeMeta.description);
+
+      const html = cachedDistHtml
+        .replace(/https:\/\/talkline-g3ds\.onrender\.com\/?/g, `${origin}/`)
+        .replace(
+          /<link rel="canonical" href="[^"]*"\s*\/>/,
+          `<link rel="canonical" href="${escapeHtmlAttr(canonicalUrl)}" />`
+        )
+        .replace(/<title>[^<]*<\/title>/, `<title>${safeTitle}</title>`)
+        .replace(
+          /<meta\s+name="description"\s+content="[^"]*"\s*\/>/,
+          `<meta name="description" content="${safeDesc}" />`
+        )
+        .replace(
+          /<meta property="og:url" content="[^"]*"\s*\/>/,
+          `<meta property="og:url" content="${escapeHtmlAttr(canonicalUrl)}" />`
+        )
+        .replace(
+          /<meta property="og:title" content="[^"]*"\s*\/>/,
+          `<meta property="og:title" content="${safeTitle}" />`
+        )
+        .replace(
+          /<meta\s+property="og:description"\s+content="[^"]*"\s*\/>/,
+          `<meta property="og:description" content="${safeDesc}" />`
+        )
+        .replace(
+          /<meta property="og:image" content="(\/[^"]*)"\s*\/>/,
+          `<meta property="og:image" content="${escapeHtmlAttr(origin)}$1" />`
+        )
+        .replace(
+          /<meta name="twitter:title" content="[^"]*"\s*\/>/,
+          `<meta name="twitter:title" content="${safeTitle}" />`
+        )
+        .replace(
+          /<meta\s+name="twitter:description"\s+content="[^"]*"\s*\/>/,
+          `<meta name="twitter:description" content="${safeDesc}" />`
+        )
+        .replace(
+          /<meta name="twitter:image" content="(\/[^"]*)"\s*\/>/,
+          `<meta name="twitter:image" content="${escapeHtmlAttr(origin)}$1" />`
+        );
+
+      res.type('text/html; charset=utf-8').send(html);
     });
   }
 
